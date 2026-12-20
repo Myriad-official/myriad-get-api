@@ -1,0 +1,10 @@
+{
+  "template": {
+    "slug": "web-app",
+    "title": "Web App",
+    "kind": "Interactive app that saves in the browser",
+    "description": "Choose for a tool that saves in the browser: to-do, habit, budget, notes, planner or other tracker. Dashboard stats, list, detail, add/edit form, search, filters.",
+    "tags": ["Apps", "Tools", "Productivity"]
+  },
+  "workspace": { "runtime": "worker" }
+}

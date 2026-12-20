@@ -1,0 +1,54 @@
+/* LOOKS. Choose one with `look: "..."` in app.config.js. To restyle, change values here or copy a
+   block under a new name. Colours are light-dark(light, dark). Nothing else holds colours or fonts. */
+
+/* paper: a warm notebook. Serif headings, hairlines, terracotta ink. */
+:root, [data-look="paper"] {
+  --bg: light-dark(#f5efe3, #1b1815); --card: light-dark(#fffcf5, #25211c);
+  --ink: light-dark(#2a231c, #f2eadc); --muted: light-dark(#7a6c5d, #a99c8b); --line: light-dark(#dccfba, #3d362e);
+  --accent: light-dark(#b8431a, #f0895a); --on-accent: light-dark(#fffcf5, #1b1815);
+  --font: "Avenir Next", "Segoe UI", system-ui, sans-serif;
+  --display: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+  --title-size: clamp(2.4rem, 7vw, 4rem); --title-weight: 500; --title-case: none; --title-track: -0.02em; --title-mark: "";
+  --radius: 5px; --edge: 1px solid var(--line); --shadow: none;
+}
+
+/* punch: loud poster. Heavy capitals, thick black outlines, hard shadows. */
+[data-look="punch"] {
+  --bg: light-dark(#ffe45c, #15130a); --card: light-dark(#fffdf2, #23200f);
+  --ink: light-dark(#141414, #fff8d6); --muted: light-dark(#55502f, #c2ba8a); --line: light-dark(#141414, #fff8d6);
+  --accent: light-dark(#2f3cff, #ffe45c); --on-accent: light-dark(#ffffff, #15130a);
+  --font: "Helvetica Neue", Arial, system-ui, sans-serif;
+  --display: Impact, "Arial Narrow Bold", "Arial Black", sans-serif;
+  --title-size: clamp(3rem, 10vw, 5.5rem); --title-weight: 900; --title-case: uppercase; --title-track: 0.01em; --title-mark: "";
+  --radius: 0px; --edge: 2.5px solid var(--line); --shadow: 5px 5px 0 var(--line);
+}
+
+/* bubble: soft and friendly. Rounded type, pillowy cards, violet. */
+[data-look="bubble"] {
+  --bg: light-dark(#f1ecff, #17132a); --card: light-dark(#ffffff, #221c3d);
+  --ink: light-dark(#27214a, #ece8ff); --muted: light-dark(#7b74a3, #a69fd0); --line: light-dark(#e2daff, #352d5c);
+  --accent: light-dark(#6d3df5, #a78bfa); --on-accent: light-dark(#ffffff, #17132a);
+  --font: ui-rounded, "SF Pro Rounded", "Nunito", "Varela Round", system-ui, sans-serif; --display: var(--font);
+  --title-size: clamp(2.2rem, 6.5vw, 3.4rem); --title-weight: 800; --title-case: none; --title-track: -0.02em; --title-mark: "";
+  --radius: 22px; --edge: 1px solid transparent; --shadow: 0 10px 30px -12px light-dark(#6d3df555, #000000aa);
+}
+
+/* terminal: a command line. Monospace, dashed frames, green on black. */
+[data-look="terminal"] {
+  --bg: light-dark(#eef2e6, #0b0f0b); --card: light-dark(#f8faf2, #101610);
+  --ink: light-dark(#14251a, #c9f7d4); --muted: light-dark(#5c7163, #6da37c); --line: light-dark(#9db3a2, #2c5a3a);
+  --accent: light-dark(#0f7a3d, #4ade80); --on-accent: light-dark(#f8faf2, #0b0f0b);
+  --font: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace; --display: var(--font);
+  --title-size: clamp(1.9rem, 6vw, 3rem); --title-weight: 700; --title-case: lowercase; --title-track: -0.03em; --title-mark: "> ";
+  --radius: 0px; --edge: 1px dashed var(--line); --shadow: none;
+}
+
+/* studio: quiet and neutral. System type, soft grey, blue. */
+[data-look="studio"] {
+  --bg: light-dark(#f3f4f6, #101114); --card: light-dark(#ffffff, #1a1c21);
+  --ink: light-dark(#16181d, #f0f1f4); --muted: light-dark(#666c78, #9a9fab); --line: light-dark(#e2e4e9, #2b2e36);
+  --accent: light-dark(#1f5eff, #7aa2ff); --on-accent: light-dark(#ffffff, #101114);
+  --font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; --display: var(--font);
+  --title-size: clamp(2rem, 6vw, 3rem); --title-weight: 700; --title-case: none; --title-track: -0.03em; --title-mark: "";
+  --radius: 12px; --edge: 1px solid var(--line); --shadow: 0 1px 2px light-dark(#0000000d, #00000066);
+}

@@ -1,0 +1,28 @@
+{
+  "name": "example-compat-report",
+  "version": "1.0.0",
+  "description": "Reference marketplace plugin: builds a compact compatibility summary (operation counts, schema status, auth, gaps) from supplied investigation context. Read-only, stdlib only, no network.",
+  "author": "MYRIAD",
+  "license": "MIT",
+  "tags": ["example", "compatibility", "report"],
+  "targets": ["api", "website", "mobile-traffic", "desktop-traffic", "agent", "mcp-server", "protocol"],
+  "inputs": ["investigation-context"],
+  "outputs": ["compat-summary"],
+  "permissions": ["read:supplied-evidence"],
+  "entrypoint": "compat_report.py",
+  "input_schema": {
+    "type": "object",
+    "required": ["endpoints"],
+    "properties": {"endpoints": {"type": "array"}, "evidence": {"type": "array"}}
+  },
+  "output_schema": {
+    "type": "object",
+    "properties": {
+      "total": {"type": "integer"},
+      "with_response_schema": {"type": "integer"},
+      "with_auth": {"type": "integer"},
+      "with_error_sample": {"type": "integer"},
+      "gaps": {"type": "array"}
+    }
+  }
+}

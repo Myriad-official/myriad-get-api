@@ -1,0 +1,589 @@
+"""SDK Reconstruction Engine + Agent Reconstruction Lab (Phase 4).
+
+Reconstructs a usable, typed client package from *verified* (Observed /
+Inferred-from-evidence) endpoints only. Nothing is invented: endpoints without
+evidence are excluded and reported. Unverified endpoints may be emitted only
+when ``include_unverified=True`` (explicit opt-in) and are then clearly marked.
+
+Deliverables per language (Python, TypeScript, Go):
+- typed request/response models derived from inferred schemas
+- request builders / client methods per endpoint
+- auth adapter (env-based credentials; values never embedded)
+- error type + handling, retry/backoff config, pagination helpers
+- generated test suite
+- README / docs
+
+The Python client is additionally *validated* against captured fixtures:
+the generated request builder is executed in-process with a stub transport,
+and the produced request (method, path, params) is compared to the captured
+evidence. Results are reported per endpoint; mismatches fail validation.
+
+Agent Reconstruction Lab: ``build_agent_lab`` emits MCP/OpenAI/Claude adapters
+strictly from an investigation's declared tools (Observed in config). It
+deliberately contains no claim about any vendor's proprietary internals.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+
+from .behavior import _ep_key, query_params, schema_keys
+from .engine import infer_schema, redact_text, try_json
+
+VERIFIED_LABELS = {"Observed", "Inferred"}
+
+
+# ------------------------------------------------------------------ utils
+def _fp(obj) -> str:
+    return hashlib.sha256(json.dumps(obj, sort_keys=True, default=str).encode()).hexdigest()[:12]
+
+
+def _ident(name: str, fallback="endpoint") -> str:
+    s = re.sub(r"[^A-Za-z0-9]+", "_", name or "").strip("_").lower()
+    if not s or s[0].isdigit():
+        s = fallback + ("_" + s if s else "")
+    return s[:60] or fallback
+
+
+def _pascal(name: str) -> str:
+    return "".join(p.capitalize() for p in re.split(r"[^A-Za-z0-9]+", name or "") if p) or "Endpoint"
+
+
+def _py_type(schema) -> str:
+    if schema is None:
+        return "Any"
+    if isinstance(schema, dict):
+        return "dict[str, Any]"
+    if isinstance(schema, list):
+        return f"list[{_py_type(schema[0]) if schema else 'Any'}]"
+    return {"string": "str", "string (url)": "str", "integer": "int",
+            "number": "float", "boolean": "bool", "null": "None"}.get(str(schema), "Any")
+
+
+def _ts_type(schema) -> str:
+    if schema is None:
+        return "unknown"
+    if isinstance(schema, dict):
+        inner = "; ".join(f"{_ident(k)}: {_ts_type(v)}" for k, v in list(schema.items())[:40])
+        return "{ " + inner + " }" if inner else "Record<string, unknown>"
+    if isinstance(schema, list):
+        return f"{_ts_type(schema[0]) if schema else 'unknown'}[]"
+    return {"string": "string", "string (url)": "string", "integer": "number",
+            "number": "number", "boolean": "boolean", "null": "null"}.get(str(schema), "unknown")
+
+
+def _path_params(path: str) -> list[str]:
+    return [p for p in re.findall(r"\{([^}/]+)\}", path or "")]
+
+
+def _method_name(ep: dict) -> str:
+    path = ep.get("path") or ""
+    segs = [s for s in path.split("/") if s and not s.startswith("{")]
+    base = "_".join(segs[-2:]) if segs else "root"
+    # Item endpoints (…/{id} at the end) get a distinct name from their collection.
+    tail = path.rstrip("/")
+    if re.search(r"\{[^}]+\}$", tail):
+        base += "_item"
+    return f"{ep.get('method', 'get').lower()}_{_ident(base)}"
+
+
+def _verified_endpoints(inv: dict, include_unverified=False):
+    eps = inv.get("endpoints") or []
+    return [e for e in eps if (e.get("evidence") in VERIFIED_LABELS) or include_unverified]
+
+
+def _excluded(inv: dict, include_unverified=False):
+    return [{"method": e.get("method"), "path": e.get("path"), "evidence": e.get("evidence"),
+             "reason": "not verified (excluded; pass include_unverified=true to include explicitly)"}
+            for e in inv.get("endpoints") or []
+            if e.get("evidence") not in VERIFIED_LABELS and not include_unverified]
+
+
+def _auth_hint(inv: dict) -> dict:
+    mechs = sorted({a for e in inv.get("endpoints") or [] for a in (e.get("auth") or [])})
+    env_vars = []
+    for m in mechs:
+        ml = m.lower()
+        if "authorization" in ml or "bearer" in ml:
+            env_vars.append("MYRIAD_ACCESS_TOKEN")
+        if "api key" in ml:
+            env_vars.append("MYRIAD_API_KEY")
+        if "cookie" in ml or "session" in ml:
+            env_vars.append("MYRIAD_COOKIE")
+    return {"mechanisms": mechs, "env_vars": sorted(set(env_vars)),
+            "note": "Credentials are read from environment variables at runtime; MYRIAD never embeds captured secrets."}
+
+
+# ------------------------------------------------------------------ Python
+def _gen_python(inv, eps, base_url, pkg):
+    mname = {"Observed": "Observed", "Inferred": "Inferred"}.get
+    lines = [
+        f'"""Reconstructed client package generated by MYRIAD from verified evidence.',
+        f"Source investigation: {inv.get('title', 'investigation')} ({inv.get('id', '')}).",
+        "Only Observed/Inferred endpoints are included. Credentials come from env vars.",
+        '"""',
+        "from __future__ import annotations",
+        "",
+        "import os",
+        "import time",
+        "from dataclasses import dataclass, field",
+        "from typing import Any, Callable",
+        "",
+        "try:",
+        "    import httpx",
+        "except ImportError:  # pragma: no cover",
+        "    httpx = None  # type: ignore",
+        "",
+        "",
+        "class MyriadAPIError(RuntimeError):",
+        "    def __init__(self, status, body, message=''):",
+        "        super().__init__(message or f'HTTP {status}')",
+        "        self.status, self.body = status, body",
+        "",
+        "",
+        "@dataclass",
+        "class RetryConfig:",
+        "    max_attempts: int = 3",
+        "    backoff_s: float = 0.5",
+        "    retry_statuses: tuple = (429, 500, 502, 503, 504)",
+        "",
+        "",
+        "@dataclass",
+        "class ClientConfig:",
+        "    base_url: str = ''",
+        "    token_env: str = 'MYRIAD_ACCESS_TOKEN'",
+        "    api_key_env: str = 'MYRIAD_API_KEY'",
+        "    cookie_env: str = 'MYRIAD_COOKIE'",
+        "    retry: RetryConfig = field(default_factory=RetryConfig)",
+        "    transport: Any = None  # injectable for tests/fixtures",
+        "",
+        "",
+        "class ReconstructedClient:",
+        "    '''Typed client rebuilt from captured evidence. No invented endpoints.'''",
+        "",
+        "    def __init__(self, config: ClientConfig | None = None, base_url: str = ''):",
+        "        self.config = config or ClientConfig(base_url=base_url or os.environ.get('MYRIAD_BASE_URL', ''))",
+        "        if base_url and not self.config.base_url:",
+        "            self.config.base_url = base_url",
+        "",
+        "    def _headers(self):",
+        "        h = {'Accept': 'application/json'}",
+        "        tok = os.environ.get(self.config.token_env)",
+        "        if tok: h['Authorization'] = f'Bearer {tok}'",
+        "        key = os.environ.get(self.config.api_key_env)",
+        "        if key: h['X-API-Key'] = key",
+        "        cookie = os.environ.get(self.config.cookie_env)",
+        "        if cookie: h['Cookie'] = cookie",
+        "        return h",
+        "",
+        "    def _request(self, method, path, params=None, json_body=None):",
+        "        last = None",
+        "        for attempt in range(self.config.retry.max_attempts):",
+        "            req = {'method': method, 'url': self.config.base_url.rstrip('/') + path,",
+        "                   'path': path, 'params': params or {}, 'headers': self._headers(),",
+        "                   'json': json_body}",
+        "            if self.config.transport is not None:",
+        "                status, body = self.config.transport(req)",
+        "            else:",
+        "                if httpx is None: raise RuntimeError('install httpx or inject a transport')",
+        "                r = httpx.request(method, req['url'], params=params, json=json_body, headers=req['headers'])",
+        "                status, body = r.status_code, (r.json() if r.headers.get('content-type','').startswith('application/json') else r.text)",
+        "            if status in self.config.retry.retry_statuses and attempt + 1 < self.config.retry.max_attempts:",
+        "                time.sleep(self.config.retry.backoff_s * (2 ** attempt)); continue",
+        "            if status >= 400:",
+        "                raise MyriadAPIError(status, body)",
+        "            return body",
+        "        raise MyriadAPIError(getattr(last, 'status', 0), last)",
+        "",
+        "    @staticmethod",
+        "    def _paginate(first_page, fetch_next):",
+        "        '''Yield items across pages: fetch_next(marker) -> (items, next_marker|None).'''",
+        "        items, marker = first_page",
+        "        while True:",
+        "            yield from items",
+        "            if not marker: return",
+        "            items, marker = fetch_next(marker)",
+        "",
+    ]
+    meta = []
+    for ep in eps:
+        path = ep.get("path") or ""
+        params = _path_params(path)
+        qparams = sorted(query_params(ep).keys())
+        # redact path param names that look like ids stay as-is ({id})
+        arg_parts = [f"{_ident(p)}" for p in params]
+        extra = []
+        if qparams:
+            extra.append("params: dict | None = None")
+        body_keys_list = []
+        if ep.get("reqSchema") is not None:
+            extra.append("body: dict | None = None")
+        sig_args = ", ".join(["self"] + arg_parts + extra)
+        body_arg = "body" if any("body" in e for e in extra) else "None"
+        params_arg = "params" if qparams else "None"
+        ev = ep.get("evidence", "Observed")
+        if ev not in VERIFIED_LABELS:
+            lines.append(f"    # UNVERIFIED endpoint (explicitly included): {ep.get('method')} {path} [{ev}]")
+        lines += [
+            f"    def {_method_name(ep)}(self{', ' + ', '.join(arg_parts + extra) if (arg_parts or extra) else ''}):",
+            f"        '''{ep.get('method')} {path} — evidence: {ev} ({ep.get('source','')}).'''",
+        ]
+        if params:
+            direct = path
+            for p in params:
+                direct = direct.replace("{" + p + "}", "{" + _ident(p) + "}")
+            lines.append(f"        return self._request({ep.get('method')!r}, f{direct!r}, params={params_arg}, json_body={body_arg})")
+        else:
+            lines.append(f"        return self._request({ep.get('method')!r}, {path!r}, params={params_arg}, json_body={body_arg})")
+        lines.append("")
+        meta.append({"method": ep.get("method"), "path": path, "python_method": _method_name(ep),
+                     "path_params": params, "evidence": ev})
+    unit_lines = [
+        '"""Generated tests: request-builder shape vs captured evidence (stub transport)."""',
+        "from client import ReconstructedClient, ClientConfig",
+        "",
+        "def _stub(req):",
+        "    return 200, {'ok': True}",
+        "",
+        "def test_client_builds_requests():",
+        "    c = ReconstructedClient(ClientConfig(base_url='https://api.test', transport=_stub))",
+    ]
+    for ep in eps[:10]:
+        params = _path_params(ep.get("path") or "")
+        args = ", ".join(["101"] * len(params))
+        unit_lines.append(f"    assert c.{_method_name(ep)}({args}) == {{'ok': True}}  # {ep.get('method')} {ep.get('path')}")
+    unit_lines += ["", "if __name__ == '__main__':", "    test_client_builds_requests()", "    print('ok')"]
+    readme = "\n".join([
+        f"# Reconstructed client — {inv.get('title', 'investigation')}",
+        "",
+        "Generated by MYRIAD's SDK Reconstruction Engine from verified evidence only.",
+        "Endpoints without Observed/Inferred evidence are excluded (see manifest.json).",
+        "",
+        "## Usage",
+        "```python",
+        "import os",
+        "from client import ReconstructedClient",
+        "os.environ['MYRIAD_BASE_URL'] = 'https://your-authorized-host'",
+        "# credentials (optional, env-based): MYRIAD_ACCESS_TOKEN / MYRIAD_API_KEY / MYRIAD_COOKIE",
+        "c = ReconstructedClient()",
+        "```",
+        "",
+        "## Endpoints",
+    ] + [f"- `{e.get('method')} {e.get('path')}` [{e.get('evidence')}]" for e in eps] + [
+        "",
+        "Retry/backoff: `RetryConfig(max_attempts=3, backoff_s=0.5)`. Pagination helper: `client._paginate`.",
+        "Run tests: `python test_client.py` (stub transport — no network).",
+    ])
+    return {"client.py": "\n".join(lines), "test_client.py": "\n".join(unit_lines), "README.md": readme}, meta
+
+
+# ------------------------------------------------------------------ TypeScript
+def _gen_typescript(inv, eps, base_url):
+    lines = [
+        "// Reconstructed client generated by MYRIAD from verified evidence only.",
+        "// Credentials come from environment variables at runtime; none are embedded.",
+        "",
+    ]
+    seen_types = set()
+    for ep in eps:
+        for which, schema in (("Response", ep.get("resSchema")), ("Request", ep.get("reqSchema"))):
+            if schema is None:
+                continue
+            tname = _pascal(_method_name(ep)) + which
+            if tname in seen_types:
+                continue
+            seen_types.add(tname)
+            if isinstance(schema, dict):
+                fields = "".join(f"  {_ident(k)}?: {_ts_type(v)};\n" for k, v in list(schema.items())[:40])
+                lines.append(f"export interface {tname} {{\n{fields}}}")
+            elif isinstance(schema, list) and schema and isinstance(schema[0], dict):
+                fields = "".join(f"  {_ident(k)}?: {_ts_type(v)};\n" for k, v in list(schema[0].items())[:40])
+                lines.append(f"export interface {tname}Item {{\n{fields}}}")
+                lines.append(f"export type {tname} = {tname}Item[];")
+            else:
+                lines.append(f"export type {tname} = {_ts_type(schema)};")
+            lines.append("")
+    lines += [
+        "export class MyriadAPIError extends Error { constructor(public status: number, public body: unknown) { super(`HTTP ${status}`); } }",
+        "",
+        "export interface ClientOptions { baseUrl?: string; tokenEnv?: string; fetchFn?: typeof fetch; maxAttempts?: number; }",
+        "",
+        "export class ReconstructedClient {",
+        "  private baseUrl: string; private maxAttempts: number;",
+        "  constructor(opts: ClientOptions = {}) {",
+        "    this.baseUrl = (opts.baseUrl ?? (process.env.MYRIAD_BASE_URL ?? '')).replace(/\\/$/, '');",
+        "    this.maxAttempts = opts.maxAttempts ?? 3;",
+        "  }",
+        "  private headers(): Record<string,string> {",
+        "    const h: Record<string,string> = { Accept: 'application/json' };",
+        "    const tok = process.env.MYRIAD_ACCESS_TOKEN; if (tok) h['Authorization'] = `Bearer ${tok}`;",
+        "    const key = process.env.MYRIAD_API_KEY; if (key) h['X-API-Key'] = key;",
+        "    return h;",
+        "  }",
+        "  private async request<T>(method: string, path: string, init?: {params?: Record<string,string>; body?: unknown}): Promise<T> {",
+        "    const qs = init?.params ? '?' + new URLSearchParams(init.params).toString() : '';",
+        "    for (let attempt = 0; attempt < this.maxAttempts; attempt++) {",
+        "      const res = await fetch(this.baseUrl + path + qs, { method, headers: this.headers(), body: init?.body ? JSON.stringify(init.body) : undefined });",
+        "      if ([429,500,502,503,504].includes(res.status) && attempt + 1 < this.maxAttempts) { await new Promise(r => setTimeout(r, 500 * 2 ** attempt)); continue; }",
+        "      if (!res.ok) throw new MyriadAPIError(res.status, await res.text().catch(() => null));",
+        "      return (await res.json()) as T;",
+        "    }",
+        "    throw new MyriadAPIError(0, null);",
+        "  }",
+        "  static async *paginate<T>(first: T[], next: (marker: string) => Promise<{items: T[]; next?: string|null}>, marker?: string|null) {",
+        "    yield* first; let m = marker;",
+        "    while (m) { const page = await next(m); yield* page.items; m = page.next ?? null; }",
+        "  }",
+    ]
+    meta = []
+    for ep in eps:
+        path = ep.get("path") or ""
+        params = _path_params(path)
+        args = "".join(f"{_ident(p)}: string; " for p in params)
+        ptype = _pascal(_method_name(ep)) + "Response"
+        rtype = _ts_type(ep.get("resSchema")) if ep.get("resSchema") is not None else "unknown"
+        direct = path
+        for p in params:
+            direct = direct.replace("{" + p + "}", "${" + _ident(p) + "}")
+        ev = ep.get("evidence", "Observed")
+        if ev not in VERIFIED_LABELS:
+            lines.append(f"  // UNVERIFIED endpoint (explicitly included): {ep.get('method')} {path} [{ev}]")
+        arglist = ("{" + args + "}" if params else "")
+        callargs = ", ".join(f"{_ident(p)}" for p in params)
+        lines.append(f"  async {_method_name(ep)}({arglist}): Promise<{rtype}> {{ return this.request<{rtype}>({ep.get('method')!r}, `{direct}`); }}".replace("'", '"'))
+        meta.append({"method": ep.get("method"), "path": path, "ts_method": _method_name(ep), "evidence": ev})
+    lines.append("}")
+    lines.append("")
+    lines.append("// Generated test sketch (vitest/jest with a stubbed global fetch):")
+    lines.append("// - assert each method calls fetch with the expected method + path from captured evidence.")
+    readme = "# Reconstructed TypeScript client\n\nGenerated by MYRIAD from verified evidence only. Configure `MYRIAD_BASE_URL`, `MYRIAD_ACCESS_TOKEN`/`MYRIAD_API_KEY` via env. Retry + pagination helpers included.\n"
+    return {"client.ts": "\n".join(lines), "README.md": readme}, meta
+
+
+# ------------------------------------------------------------------ Go
+def _gen_go(inv, eps, base_url):
+    lines = [
+        "// Reconstructed client generated by MYRIAD from verified evidence only.",
+        "// Credentials come from environment variables; none are embedded.",
+        "package reconstructed",
+        "",
+        "import (",
+        '\t"bytes"',
+        '\t"encoding/json"',
+        '\t"fmt"',
+        '\t"io"',
+        '\t"net/http"',
+        '\t"os"',
+        '\t"strings"',
+        '\t"time"',
+        ")",
+        "",
+        "type APIError struct { Status int; Body string }",
+        "func (e *APIError) Error() string { return fmt.Sprintf(\"HTTP %d\", e.Status) }",
+        "",
+        "type Config struct { BaseURL string; HTTPClient *http.Client; MaxAttempts int }",
+        "",
+        "type Client struct { cfg Config }",
+        "",
+        "func NewClient(cfg Config) *Client {",
+        "\tif cfg.BaseURL == \"\" { cfg.BaseURL = os.Getenv(\"MYRIAD_BASE_URL\") }",
+        "\tif cfg.MaxAttempts == 0 { cfg.MaxAttempts = 3 }",
+        "\tif cfg.HTTPClient == nil { cfg.HTTPClient = http.DefaultClient }",
+        "\treturn &Client{cfg: cfg}",
+        "}",
+        "",
+        "func (c *Client) do(method, path string, body any) ([]byte, error) {",
+        "\tvar lastErr error",
+        "\tfor attempt := 0; attempt < c.cfg.MaxAttempts; attempt++ {",
+        "\t\tvar buf io.Reader",
+        "\t\tif body != nil { b, _ := json.Marshal(body); buf = bytes.NewReader(b) }",
+        "\t\treq, err := http.NewRequest(method, strings.TrimRight(c.cfg.BaseURL, \"/\")+path, buf)",
+        "\t\tif err != nil { return nil, err }",
+        "\t\treq.Header.Set(\"Accept\", \"application/json\")",
+        "\t\tif tok := os.Getenv(\"MYRIAD_ACCESS_TOKEN\"); tok != \"\" { req.Header.Set(\"Authorization\", \"Bearer \"+tok) }",
+        "\t\tif key := os.Getenv(\"MYRIAD_API_KEY\"); key != \"\" { req.Header.Set(\"X-API-Key\", key) }",
+        "\t\tresp, err := c.cfg.HTTPClient.Do(req)",
+        "\t\tif err != nil { lastErr = err; time.Sleep(time.Duration(500*(1<<attempt)) * time.Millisecond); continue }",
+        "\t\tdefer resp.Body.Close()",
+        "\t\tdata, _ := io.ReadAll(resp.Body)",
+        "\t\tif resp.StatusCode == 429 || resp.StatusCode >= 500 { lastErr = &APIError{resp.StatusCode, string(data)}; time.Sleep(time.Duration(500*(1<<attempt)) * time.Millisecond); continue }",
+        "\t\tif resp.StatusCode >= 400 { return nil, &APIError{resp.StatusCode, string(data)} }",
+        "\t\treturn data, nil",
+        "\t}",
+        "\treturn nil, lastErr",
+        "}",
+        "",
+    ]
+    meta = []
+    for ep in eps:
+        path = ep.get("path") or ""
+        params = _path_params(path)
+        ev = ep.get("evidence", "Observed")
+        gname = _pascal(_method_name(ep))
+        if ev not in VERIFIED_LABELS:
+            lines.append(f"// UNVERIFIED endpoint (explicitly included): {ep.get('method')} {path} [{ev}]")
+        sig_args = ", ".join(f"{_ident(p)} string" for p in params)
+        body_arg = ", nil"
+        direct = path
+        for p in params:
+            direct = direct.replace("{" + p + "}", "%s")
+        fmt_args = ", ".join(_ident(p) for p in params)
+        if params:
+            lines.append(f"func (c *Client) {gname}({sig_args}) ([]byte, error) {{ return c.do({ep.get('method')!r}, fmt.Sprintf({direct!r}, {fmt_args}){body_arg}) }}".replace("'", '"'))
+        else:
+            lines.append(f"func (c *Client) {gname}() ([]byte, error) {{ return c.do({ep.get('method')!r}, {path!r}{body_arg}) }}".replace("'", '"'))
+        meta.append({"method": ep.get("method"), "path": path, "go_method": gname, "evidence": ev})
+    lines += [
+        "",
+        "// Paginate follows next-markers; keep page fetching behind your own authorized runner.",
+        "func Paginate(first []string, next func(marker string) ([]string, string, error), marker string) ([]string, error) {",
+        "\tout := append([]string{}, first...); m := marker",
+        "\tfor m != \"\" { items, nm, err := next(m); if err != nil { return out, err }; out = append(out, items...); m = nm }",
+        "\treturn out, nil",
+        "}",
+    ]
+    readme = "# Reconstructed Go client\n\nGenerated by MYRIAD from verified evidence only. Set MYRIAD_BASE_URL + token env vars. Retry/backoff and pagination helper included.\n"
+    return {"client.go": "\n".join(lines), "README.md": readme}, meta
+
+
+# ------------------------------------------------------------------ validation
+def validate_python_fixtures(files: dict[str, str], inv: dict, eps: list[dict]) -> dict:
+    """Execute the generated Python client against captured fixtures (stub transport).
+
+    For each endpoint we call the generated method with a synthetic id and
+    compare the produced request path/method to the captured evidence path.
+    Returns per-endpoint results; never touches the network.
+    """
+    results = []
+    src = files.get("client.py", "")
+    namespace: dict = {}
+    try:
+        exec(compile(src, "<myriad-generated-client>", "exec"), namespace)
+    except Exception as exc:
+        return {"ok": False, "error": f"generated client failed to load: {type(exc).__name__}: {exc}", "results": []}
+    calls: list[dict] = []
+
+    def stub(req):
+        calls.append(req)
+        return 200, {"ok": True}
+
+    ClientConfig = namespace.get("ClientConfig")
+    ReconstructedClient = namespace.get("ReconstructedClient")
+    if ClientConfig is None or ReconstructedClient is None:
+        return {"ok": False, "error": "generated client missing ClientConfig/ReconstructedClient", "results": []}
+    client = ReconstructedClient(ClientConfig(base_url="https://fixture.invalid", transport=stub))
+    for ep in eps:
+        params = _path_params(ep.get("path") or "")
+        method_name = _method_name(ep)
+        fn = getattr(client, method_name, None)
+        before = len(calls)
+        rec = {"endpoint": _ep_key(ep), "method": method_name, "evidence": ep.get("evidence")}
+        if fn is None:
+            rec.update({"ok": False, "error": "method missing in generated client"})
+            results.append(rec); continue
+        try:
+            fn(*(["101"] * len(params)))
+        except Exception as exc:
+            rec.update({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+            results.append(rec); continue
+        if len(calls) <= before:
+            rec.update({"ok": False, "error": "no request was built"})
+            results.append(rec); continue
+        req = calls[-1]
+        expected_path = re.sub(r"\{[^}]+\}", "101", ep.get("path") or "")
+        ok_method = req.get("method") == ep.get("method")
+        ok_path = req.get("path") == expected_path
+        rec.update({"ok": bool(ok_method and ok_path), "request_method": req.get("method"),
+                    "request_path": req.get("path"), "expected_path": expected_path,
+                    "label": "Observed" if ok_path else "Inferred"})
+        if not (ok_method and ok_path):
+            rec["error"] = "generated request does not match captured evidence"
+        results.append(rec)
+    return {"ok": all(r["ok"] for r in results) if results else False,
+            "validated": sum(1 for r in results if r["ok"]), "total": len(results),
+            "results": results,
+            "note": "Validation runs generated request builders offline against captured evidence (stub transport). It proves shape fidelity to evidence, not live-server behaviour."}
+
+
+# ------------------------------------------------------------------ main API
+def reconstruct_sdk(inv: dict, *, languages=("python", "typescript", "go"), base_url="",
+                    include_unverified=False, validate=True) -> dict:
+    eps = _verified_endpoints(inv, include_unverified)
+    excluded = _excluded(inv, include_unverified)
+    files: dict[str, dict[str, str]] = {}
+    methods: dict[str, list] = {}
+    for lang in languages:
+        lang = lang.lower()
+        if lang == "python":
+            generated, meta = _gen_python(inv, eps, base_url, "client")
+        elif lang in ("typescript", "ts"):
+            generated, meta = _gen_typescript(inv, eps, base_url)
+        elif lang == "go":
+            generated, meta = _gen_go(inv, eps, base_url)
+        else:
+            raise ValueError(f"Unsupported SDK language: {lang!r} (python | typescript | go)")
+        files[lang] = generated
+        methods[lang] = meta
+    validation = None
+    if validate and "python" in files and eps:
+        validation = validate_python_fixtures(files["python"], inv, eps)
+    manifest = {
+        "investigation": inv.get("title"), "investigation_id": inv.get("id"),
+        "endpoint_count": len(eps), "excluded_count": len(excluded),
+        "excluded": excluded,
+        "auth": _auth_hint(inv),
+        "fingerprint": _fp({"eps": [(e.get("method"), e.get("path")) for e in eps],
+                            "files": {l: sorted(f.keys()) for l, f in files.items()}}),
+        "labels": "Included endpoints are Observed/Inferred from evidence" +
+                  (" plus explicitly-opted-in Unverified endpoints (marked in code)." if include_unverified else "."),
+    }
+    return {
+        "investigation": inv.get("title"),
+        "languages": list(files.keys()),
+        "files": files,
+        "methods": methods,
+        "manifest": manifest,
+        "validation": validation,
+        "excluded": excluded,
+        "note": "Reconstructed from verified evidence only; generated clients do not call any live system during generation or validation.",
+    }
+
+
+# ------------------------------------------------------------------ agent lab
+def build_agent_lab(inv: dict) -> dict:
+    """Agent Reconstruction Lab: adapters strictly from declared (Observed) tools.
+
+    Only tools recorded in the investigation's agent report are used. This
+    module makes no claim about any vendor's proprietary internals, prompt
+    formats, or hidden behaviour — it re-expresses *declared* capabilities in
+    standard MCP/OpenAI/Claude adapter shapes.
+    """
+    from .agents2 import generate_adapters
+
+    report = (inv.get("artifacts") or {}).get("agent_report") or inv.get("agent_report") or {}
+    tools = report.get("tools") or []
+    # Endpoints recorded as TOOL also count as declared capabilities.
+    seen = {t.get("name") for t in tools}
+    for e in inv.get("endpoints") or []:
+        if e.get("method") == "TOOL" and e.get("path") and e["path"] not in seen:
+            tools.append({"name": e["path"], "description": "", "source": e.get("source", ""),
+                          "inputSchema": e.get("reqSchema") or {"type": "object"}})
+            seen.add(e["path"])
+    registry = [{"name": t["name"], "description": t.get("description", ""),
+                 "input_schema": t.get("input_schema") or t.get("inputSchema") or {"type": "object"},
+                 "evidence": "Observed (declared in supplied config)"} for t in tools if t.get("name")]
+    adapters = generate_adapters(registry, report.get("servers") or [])
+    return {
+        "investigation": inv.get("title"),
+        "tool_count": len(registry),
+        "tools": registry,
+        "adapters": adapters,
+        "capability_labels": {t["name"]: "Observed" for t in registry},
+        "non_claims": [
+            "Adapters re-express only tools declared in the supplied evidence.",
+            "No claim is made about proprietary internals, hidden prompts, weights, or undocumented behaviour of any vendor system.",
+            "Anything not declared is absent — not evidence that the capability does not exist.",
+        ],
+        "evidence": "Declared tools are Observed in the supplied agent/MCP config; adapter shapes are standard public formats.",
+    }

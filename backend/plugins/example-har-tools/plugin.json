@@ -1,0 +1,12 @@
+{
+  "name": "example-har-tools",
+  "version": "1.0.0",
+  "description": "Reference plugin: summarises endpoints/tools from an investigation context and lists uncovered evidence gaps.",
+  "targets": ["api", "website", "mobile-traffic", "desktop-traffic"],
+  "inputs": ["investigation-context"],
+  "outputs": ["summary"],
+  "permissions": ["read:supplied-evidence"],
+  "entrypoint": "har_tools.py",
+  "input_schema": {"type": "object", "required": ["endpoints"], "properties": {"endpoints": {"type": "array"}, "evidence": {"type": "array"}}},
+  "output_schema": {"type": "object", "properties": {"endpoint_count": {"type": "integer"}, "methods": {"type": "object"}, "evidence_gaps": {"type": "array"}}}
+}
